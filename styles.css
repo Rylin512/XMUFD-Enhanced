@@ -12,8 +12,7 @@
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.15);
   z-index: 999999;
   font-family:
-    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue',
-    Arial, sans-serif;
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   overflow: hidden;
   animation: slideIn 0.3s ease-out;
 }
@@ -252,7 +251,7 @@
   }
 }
 
-/*已成功下载过的文件 */
+/*已成功下载或已交给浏览器下载的文件 */
 .xmu-downloaded-badge {
   display: inline-block;
   margin-left: 6px;
@@ -275,4 +274,18 @@
 
 .xmu-download-btn.downloaded:hover {
   box-shadow: 0 4px 8px rgba(15, 118, 110, 0.4);
+}
+
+.xmu-downloaded-badge.initiated {
+  color: #1d4ed8;
+  background: #dbeafe;
+}
+
+.xmu-download-btn.initiated {
+  background: linear-gradient(135deg, #2563eb 0%, #1e40af 100%);
+  box-shadow: 0 2px 4px rgba(37, 99, 235, 0.3);
+}
+
+.xmu-download-btn.initiated:hover {
+  box-shadow: 0 4px 8px rgba(37, 99, 235, 0.4);
 }

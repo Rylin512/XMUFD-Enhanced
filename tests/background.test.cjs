@@ -6,13 +6,9 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(
-  path.join(__dirname, '..', 'background.js'),
-  'utf8',
-);
+const source = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
 const RECORDS_KEY = 'xmuDownloadRecords';
-const PREVIEW_URL =
-  'https://c-media.xmu.edu.cn/download/processed/key.pdf?token=test';
+const PREVIEW_URL = 'https://c-media.xmu.edu.cn/download/processed/key.pdf?token=test';
 const ORIGINAL_URL = 'https://lnt.xmu.edu.cn/api/uploads/123/blob';
 
 function loadWorker(options = {}) {
@@ -24,15 +20,20 @@ function loadWorker(options = {}) {
     searchError,
     storage = {},
     downloads = [],
+    safari = false,
+    tabsCreateError,
+    tabId = 501,
   } = options;
 
   let listener;
   let changedListener;
-  const calls = { fetch: [], download: [], search: [] };
+  const calls = { fetch: [], download: [], search: [], tabsCreate: [] };
   const state = {
     storage: JSON.parse(JSON.stringify(storage)),
     downloads: downloads.map((item) => ({ ...item })),
     nextId: downloadId,
+    tabs: [],
+    nextTabId: tabId,
   };
 
   function notify(change) {
@@ -58,14 +59,30 @@ function loadWorker(options = {}) {
     },
     storage: {
       local: {
-        get: async (key) =>
-          JSON.parse(JSON.stringify({ [key]: state.storage[key] })),
+        get: async (key) => JSON.parse(JSON.stringify({ [key]: state.storage[key] })),
         set: async (values) => {
           Object.assign(state.storage, JSON.parse(JSON.stringify(values)));
         },
       },
     },
-    downloads: {
+    tabs: {
+      create: async (request) => {
+        calls.tabsCreate.push(request);
+        if (tabsCreateError) throw new Error(tabsCreateError);
+        const created = {
+          id: state.nextTabId,
+          url: request.url,
+          active: request.active === true,
+        };
+        state.nextTabId += 1;
+        state.tabs.push(created);
+        return { ...created };
+      },
+    },
+  };
+
+  if (!safari) {
+    chrome.downloads = {
       download: async (request) => {
         calls.download.push(request);
         if (downloadError) throw new Error(downloadError);
@@ -97,14 +114,13 @@ function loadWorker(options = {}) {
           changedListener = fn;
         },
       },
-    },
-  };
+    };
+  }
 
   async function fakeFetch(url, fetchOptions) {
     calls.fetch.push({ url, options: fetchOptions });
     if (url.endsWith('/blob')) {
-      if (handshake === 'redirect')
-        return { status: 0, type: 'opaqueredirect', body: null };
+      if (handshake === 'redirect') return { status: 0, type: 'opaqueredirect', body: null };
       if (handshake === 'direct')
         return { status: 200, type: 'basic', body: { cancel: async () => {} } };
       if (handshake === 'error') throw new TypeError('Failed to fetch');
@@ -135,8 +151,7 @@ function loadWorker(options = {}) {
   function send(request) {
     return new Promise((resolve) => {
       const keepOpen = listener(request, {}, resolve);
-      if (!keepOpen)
-        throw new Error('background did not keep the channel open');
+      if (!keepOpen) throw new Error('background did not keep the channel open');
     });
   }
 
@@ -183,9 +198,7 @@ function documentRequest(overrides = {}) {
 }
 
 function statusRequest(
-  files = [
-    { uploadId: 123, referenceId: 91, uploadKey: 'abc', fileName: 'a.docx' },
-  ],
+  files = [{ uploadId: 123, referenceId: 91, uploadKey: 'abc', fileName: 'a.docx' }],
 ) {
   return { type: 'GET_DOWNLOAD_STATUS', files };
 }
@@ -212,10 +225,7 @@ for (const [label, uploadType, uploadId, name] of [
     assert.equal(result.source, 'original');
     assert.equal(result.downloadId, 41);
     assert.equal(worker.calls.fetch.length, 1);
-    assert.equal(
-      worker.calls.fetch[0].url,
-      `https://lnt.xmu.edu.cn/api/uploads/${uploadId}/blob`,
-    );
+    assert.equal(worker.calls.fetch[0].url, `https://lnt.xmu.edu.cn/api/uploads/${uploadId}/blob`);
     assert.equal(worker.calls.fetch[0].options.redirect, 'manual');
     assert.equal(worker.calls.download.length, 1);
     assert.equal(worker.calls.download[0].url, worker.calls.fetch[0].url);
@@ -282,9 +292,7 @@ for (const [label, handshake] of [
 
 test('a missing upload id with a document reference uses the PDF fallback', async () => {
   const worker = loadWorker();
-  const result = await worker.send(
-    documentRequest({ uploadId: null, allowDownload: false }),
-  );
+  const result = await worker.send(documentRequest({ uploadId: null, allowDownload: false }));
   assert.equal(result.success, true);
   assert.equal(result.source, 'preview');
   assert.equal(worker.calls.fetch.length, 1);
@@ -346,7 +354,9 @@ test('no download record means an ordinary download button', async () => {
     {
       downloaded: false,
       inProgress: false,
+      browserInitiated: false,
       source: null,
+      tabId: null,
       downloadId: null,
       lastError: null,
     },
@@ -445,14 +455,10 @@ test('legacy successful browser downloads are recognized without extension stora
 
 test('legacy processed PDF previews are recognized by the upload key', async () => {
   const worker = loadWorker({
-    downloads: [
-      { id: 218, state: 'complete', url: PREVIEW_URL, finalUrl: PREVIEW_URL },
-    ],
+    downloads: [{ id: 218, state: 'complete', url: PREVIEW_URL, finalUrl: PREVIEW_URL }],
   });
   const status = await worker.send(
-    statusRequest([
-      { uploadId: 123, referenceId: 91, uploadKey: 'key', fileName: 'a.docx' },
-    ]),
+    statusRequest([{ uploadId: 123, referenceId: 91, uploadKey: 'key', fileName: 'a.docx' }]),
   );
   assert.equal(status.statuses['upload:123'].downloaded, true);
   assert.equal(status.statuses['upload:123'].source, 'preview');
@@ -494,19 +500,125 @@ test('PDF preview fallback is tracked and reported as preview, not original', as
   const status = await worker.send(statusRequest());
   assert.equal(status.statuses['upload:123'].downloaded, true);
   assert.equal(status.statuses['upload:123'].source, 'preview');
-  assert.equal(
-    worker.state.storage[RECORDS_KEY]['upload:123'].fileName,
-    'a.docx',
-  );
+  assert.equal(worker.state.storage[RECORDS_KEY]['upload:123'].fileName, 'a.docx');
 });
 
 test('download status falls back to stored progress when browser history cannot be searched', async () => {
- const worker = loadWorker({ searchError: 'simulated search error', downloadId:91 });
- const started = await worker.send(documentRequest());
- assert.equal(started.success, true);
- const result = await worker.send(statusRequest());
- assert.equal(result.success, true);
- assert.equal(result.statuses['upload:123'].downloaded, false);
- assert.equal(result.statuses['upload:123'].inProgress, true);
- assert.equal(result.statuses['upload:123'].lastError, null);
+  const worker = loadWorker({ searchError: 'simulated search error', downloadId: 91 });
+  const started = await worker.send(documentRequest());
+  assert.equal(started.success, true);
+  const result = await worker.send(statusRequest());
+  assert.equal(result.success, true);
+  assert.equal(result.statuses['upload:123'].downloaded, false);
+  assert.equal(result.statuses['upload:123'].inProgress, true);
+  assert.equal(result.statuses['upload:123'].lastError, null);
+});
+
+//Safari Web Extensions do not implement the downloads API. These tests simulate that
+//environment using the same messaging and Safari tabs API surface.
+test('Safari: without downloads API, original download is handed to a background tab', async () => {
+  const worker = loadWorker({ safari: true });
+  const result = await worker.send(documentRequest({ allowDownload: false }));
+  assert.equal(result.success, true);
+  assert.equal(result.source, 'original');
+  assert.equal(result.delivery, 'browser-tab');
+  assert.equal(result.downloadId, null);
+  assert.equal(result.tabId, 501);
+  assert.equal(worker.calls.fetch.length, 1);
+  assert.equal(worker.calls.fetch[0].url, ORIGINAL_URL);
+  assert.equal(worker.calls.download.length, 0);
+  assert.equal(worker.calls.tabsCreate.length, 1);
+  assert.deepEqual({ ...worker.calls.tabsCreate[0] }, { url: ORIGINAL_URL, active: false });
+});
+
+test('Safari: handoff is reported as initiated, never as a confirmed download', async () => {
+  const worker = loadWorker({ safari: true });
+  const result = await worker.send(documentRequest());
+  assert.equal(result.success, true);
+  const status = await worker.send(statusRequest());
+  assert.equal(status.success, true);
+  assert.equal(status.statuses['upload:123'].downloaded, false);
+  assert.equal(status.statuses['upload:123'].inProgress, false);
+  assert.equal(status.statuses['upload:123'].browserInitiated, true);
+  assert.equal(status.statuses['upload:123'].source, 'original');
+  assert.equal(status.statuses['upload:123'].tabId, 501);
+  assert.equal(status.statuses['upload:123'].lastError, null);
+  const record = worker.state.storage[RECORDS_KEY]['upload:123'];
+  assert.equal(record.completed.length, 0);
+  assert.equal(record.last.state, 'browser');
+  assert.equal(record.last.via, 'browser-tab');
+});
+
+test('Safari: initiated state persists across worker restart and repeated handoff', async () => {
+  const first = loadWorker({ safari: true, tabId: 610 });
+  await first.send(documentRequest());
+  const second = loadWorker({ safari: true, tabId: 777, storage: first.state.storage });
+  let status = await second.send(statusRequest());
+  assert.equal(status.statuses['upload:123'].browserInitiated, true);
+  assert.equal(status.statuses['upload:123'].tabId, 610);
+  assert.equal(status.statuses['upload:123'].downloaded, false);
+
+  const again = await second.send(documentRequest({ allowDownload: false }));
+  assert.equal(again.success, true);
+  assert.equal(again.delivery, 'browser-tab');
+  assert.equal(again.tabId, 777);
+  status = await second.send(statusRequest());
+  assert.equal(status.statuses['upload:123'].browserInitiated, true);
+  assert.equal(status.statuses['upload:123'].downloaded, false);
+  assert.equal(status.statuses['upload:123'].tabId, 777);
+});
+
+test('Safari: a document may fall back to the PDF preview in the browser tab', async () => {
+  const worker = loadWorker({ safari: true, handshake: 'forbidden' });
+  const result = await worker.send(documentRequest({ allowDownload: false }));
+  assert.equal(result.success, true);
+  assert.equal(result.source, 'preview');
+  assert.equal(result.delivery, 'browser-tab');
+  assert.equal(result.downloadId, null);
+  assert.equal(worker.calls.fetch.length, 2);
+  assert.equal(worker.calls.tabsCreate.length, 1);
+  assert.deepEqual({ ...worker.calls.tabsCreate[0] }, { url: PREVIEW_URL, active: false });
+  assert.equal(worker.calls.download.length, 0);
+  const status = await worker.send(statusRequest());
+  assert.equal(status.statuses['upload:123'].downloaded, false);
+  assert.equal(status.statuses['upload:123'].browserInitiated, true);
+  assert.equal(status.statuses['upload:123'].source, 'preview');
+});
+
+test('Safari: non-document original failure never opens the document preview', async () => {
+  const worker = loadWorker({ safari: true, handshake: 'forbidden' });
+  const result = await worker.send(
+    documentRequest({
+      uploadType: 'image',
+      uploadId: 24610,
+      fileName: 'logo.png',
+      allowDownload: false,
+    }),
+  );
+  assert.equal(result.success, false);
+  assert.equal(worker.calls.fetch.length, 1);
+  assert.equal(worker.calls.tabsCreate.length, 0);
+  assert.equal(worker.state.storage[RECORDS_KEY], undefined);
+});
+
+test('Safari: failure to open the download tab is reported and not recorded', async () => {
+  const worker = loadWorker({ safari: true, tabsCreateError: 'simulated tab error' });
+  const result = await worker.send(documentRequest());
+  assert.equal(result.success, false);
+  assert.match(result.error, /无法发起浏览器下载: simulated tab error/);
+  assert.equal(worker.calls.tabsCreate.length, 1);
+  const status = await worker.send(statusRequest());
+  assert.equal(status.statuses['upload:123'].downloaded, false);
+  assert.equal(status.statuses['upload:123'].browserInitiated, false);
+  assert.equal(worker.state.storage[RECORDS_KEY], undefined);
+});
+
+test('Chrome/Edge downloads API path remains separate from the Safari tab fallback', async () => {
+  const worker = loadWorker();
+  const result = await worker.send(documentRequest());
+  assert.equal(result.delivery, 'downloads-api');
+  assert.equal(result.downloadId, 41);
+  assert.equal(typeof result.tabId, 'undefined');
+  assert.equal(worker.calls.download.length, 1);
+  assert.equal(worker.calls.tabsCreate.length, 0);
 });

@@ -1,15 +1,10 @@
 {
   "manifest_version": 3,
   "name": "XMUFD Inline",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "在网页内直接显示下载按钮，无需弹窗",
-  "permissions": [
-    "downloads",
-    "storage"
-  ],
-  "host_permissions": [
-    "https://lnt.xmu.edu.cn/*"
-  ],
+  "permissions": ["downloads", "storage"],
+  "host_permissions": ["https://lnt.xmu.edu.cn/*"],
   "background": {
     "service_worker": "background.js"
   },
@@ -35,4 +30,3 @@
     }
   ]
 }
-

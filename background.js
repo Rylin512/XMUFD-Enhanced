@@ -4,8 +4,22 @@ console.log('[XMU Downloader Inline Background] Service worker started');
 const DOWNLOAD_RECORDS_KEY = 'xmuDownloadRecords';
 let recordMutation = Promise.resolve();
 
+//Safari提供 browser和 chrome两个兼容命名空间；选择标准 browser，旧Chromium回退chrome。
+const extension = globalThis.browser || globalThis.chrome;
+
+//Safari不提供 chrome.downloads。必须按需访问这个属性，不能在最外层直接调用它的方法。
+function getDownloadManager() {
+  try {
+    const manager = extension.downloads;
+    return manager && typeof manager.download === 'function' ? manager : null;
+  } catch (error) {
+    console.debug('[XMU Downloader Inline Background] Downloads API unavailable:', error);
+    return null;
+  }
+}
+
 //监听来自 content script的消息
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+extension.runtime.onMessage.addListener((request, sender, sendResponse) => {
   console.log('[XMU Downloader Inline Background] Message received:', request.type);
 
   if (request.type === 'DOWNLOAD_FILE') {
@@ -162,10 +176,10 @@ function queueRecordMutation(mutator) {
   const operation = recordMutation
     .catch(() => {})
     .then(async () => {
-      const stored = await chrome.storage.local.get(DOWNLOAD_RECORDS_KEY);
+      const stored = await extension.storage.local.get(DOWNLOAD_RECORDS_KEY);
       const records = stored[DOWNLOAD_RECORDS_KEY] || {};
       const result = await mutator(records);
-      await chrome.storage.local.set({ [DOWNLOAD_RECORDS_KEY]: records });
+      await extension.storage.local.set({ [DOWNLOAD_RECORDS_KEY]: records });
       return result;
     });
   recordMutation = operation.catch(() => {});
@@ -173,20 +187,60 @@ function queueRecordMutation(mutator) {
 }
 
 async function startTrackedDownload(options, request, source) {
-  const downloadId = await chrome.downloads.download(options);
-  if (downloadId == null) {
-    throw new Error('下载未开始，可能取消了保存对话框');
+  const manager = getDownloadManager();
+
+  //Edge / Chrome：由下载 API创建可跟踪的任务。
+  if (manager) {
+    const downloadId = await manager.download(options);
+    if (downloadId == null) {
+      throw new Error('下载未开始，可能取消了保存对话框');
+    }
+    try {
+      await rememberDownloadStart(request, source, {
+        id: downloadId,
+        via: 'downloads-api',
+        state: 'in_progress',
+      });
+    } catch (error) {
+      //记录失败不应撤销已经开始的浏览器下载；仍可按旧下载记录或再次尝试识别。
+      console.warn('[XMU Downloader Inline Background] Could not remember download start:', error);
+    }
+    return { downloadId, source, delivery: 'downloads-api' };
   }
-  try {
-    await rememberDownloadStart(request, downloadId, source);
-  } catch (error) {
-    //记录失败不应撤销已经开始的浏览器下载；仍可按旧下载记录或再次尝试识别。
-    console.warn('[XMU Downloader Inline Background] Could not remember download start:', error);
-  }
-  return { downloadId, source };
+
+  //Safari：没有 downloads API。在后台标签页打开平台的下载入口，让 Safari自己的下载器处理。
+  return startBrowserTabDownload(options, request, source);
 }
 
-async function rememberDownloadStart(request, downloadId, source) {
+async function startBrowserTabDownload(options, request, source) {
+  const tabs = extension.tabs;
+  if (!tabs || typeof tabs.create !== 'function') {
+    throw new Error('当前浏览器不支持扩展下载API，也无法创建下载标签页');
+  }
+
+  let tab;
+  try {
+    tab = await tabs.create({ url: options.url, active: false });
+  } catch (error) {
+    throw new Error(`无法发起浏览器下载: ${error.message}`);
+  }
+  if (!tab || tab.id == null) {
+    throw new Error('下载标签页未创建，无法确认下载已发起');
+  }
+
+  try {
+    await rememberDownloadStart(request, source, {
+      id: tab.id,
+      via: 'browser-tab',
+      state: 'browser',
+    });
+  } catch (error) {
+    console.warn('[XMU Downloader Inline Background] Could not remember browser download:', error);
+  }
+  return { downloadId: null, tabId: tab.id, source, delivery: 'browser-tab' };
+}
+
+async function rememberDownloadStart(request, source, transfer) {
   const key = downloadRecordKey(request);
   await queueRecordMutation((records) => {
     const existing = records[key] || {};
@@ -198,9 +252,10 @@ async function rememberDownloadStart(request, downloadId, source) {
       fileName: request.fileName || existing.fileName || '',
       completed,
       last: {
-        id: downloadId,
+        id: transfer.id,
+        via: transfer.via,
         source,
-        state: 'in_progress',
+        state: transfer.state,
         startedAt: new Date().toISOString(),
       },
     };
@@ -214,7 +269,7 @@ async function updateTrackedDownload(downloadId, state, error) {
   await queueRecordMutation((records) => {
     for (const record of Object.values(records)) {
       const last = record.last;
-      if (!last || last.id !== downloadId) {
+      if (!last || last.id !== downloadId || last.via === 'browser-tab') {
         continue;
       }
       last.state = state;
@@ -240,25 +295,32 @@ async function updateTrackedDownload(downloadId, state, error) {
   });
 }
 
-chrome.downloads.onChanged.addListener((change) => {
-  if (!change || !change.state) {
-    return;
-  }
-  updateTrackedDownload(
-    change.id,
-    change.state.current,
-    change.error && change.error.current,
-  ).catch((error) => {
-    console.warn('[XMU Downloader Inline Background] Could not update download status:', error);
+const initialDownloadManager = getDownloadManager();
+if (
+  initialDownloadManager &&
+  initialDownloadManager.onChanged &&
+  typeof initialDownloadManager.onChanged.addListener === 'function'
+) {
+  initialDownloadManager.onChanged.addListener((change) => {
+    if (!change || !change.state) {
+      return;
+    }
+    updateTrackedDownload(
+      change.id,
+      change.state.current,
+      change.error && change.error.current,
+    ).catch((error) => {
+      console.warn('[XMU Downloader Inline Background] Could not update download status:', error);
+    });
   });
-});
+}
 
 //service worker休眠期间若有完成事件没处理，用 downloads.search的当前状态补齐。
 async function reconcileTrackedDownloads(itemsById) {
   return queueRecordMutation((records) => {
     for (const record of Object.values(records)) {
       const last = record.last;
-      if (!last || last.state !== 'in_progress') {
+      if (!last || last.state !== 'in_progress' || last.via === 'browser-tab') {
         continue;
       }
       const item = itemsById.get(last.id);
@@ -337,25 +399,29 @@ function getCompletedDownloadFromHistory(file, downloads) {
 async function getDownloadStatuses(files) {
   const statuses = {};
   await recordMutation.catch(() => {});
-let stored = await chrome.storage.local.get(DOWNLOAD_RECORDS_KEY);
-let records = stored[DOWNLOAD_RECORDS_KEY] || {};
-let downloads = [];
- let canSearchDownloads = false;
+  const stored = await extension.storage.local.get(DOWNLOAD_RECORDS_KEY);
+  let records = stored[DOWNLOAD_RECORDS_KEY] || {};
+  let downloads = [];
+  let canSearchDownloads = false;
+  const manager = getDownloadManager();
 
-try {
-downloads = await chrome.downloads.search({});
- canSearchDownloads = true;
-} catch (error) {
-console.warn('[XMU Downloader Inline Background] Could not search browser downloads:', error);
-}
+  //Safari没有下载管理API，只能依赖本扩展保存的记录。
+  if (manager && typeof manager.search === 'function') {
+    try {
+      downloads = await manager.search({});
+      canSearchDownloads = true;
+    } catch (error) {
+      console.warn('[XMU Downloader Inline Background] Could not search browser downloads:', error);
+    }
+  }
 
-const itemsById = new Map(downloads.map((item) => [item.id, item]));
- if (
- canSearchDownloads &&
- Object.values(records).some((record) => record.last && record.last.state === 'in_progress')
- ) {
-records = await reconcileTrackedDownloads(itemsById);
-}
+  const itemsById = new Map(downloads.map((item) => [item.id, item]));
+  if (
+    canSearchDownloads &&
+    Object.values(records).some((record) => record.last && record.last.state === 'in_progress')
+  ) {
+    records = await reconcileTrackedDownloads(itemsById);
+  }
 
   for (const file of files) {
     if (!file || typeof file !== 'object') {
@@ -366,12 +432,14 @@ records = await reconcileTrackedDownloads(itemsById);
     const status = {
       downloaded: false,
       inProgress: false,
+      browserInitiated: false,
       source: null,
       downloadId: null,
+      tabId: null,
       lastError: null,
     };
 
-if (record) {
+    if (record) {
       const completed = Array.isArray(record.completed) ? record.completed : [];
       if (completed.length > 0) {
         const latestCompleted = completed[completed.length - 1];
@@ -381,18 +449,23 @@ if (record) {
       }
 
       const last = record.last;
-if (last) {
-const item = itemsById.get(last.id);
- const state = item
- ? item.state
- : last.state === 'interrupted'
- ? 'interrupted'
- : canSearchDownloads
- ? 'interrupted'
- : last.state;
- if (state === 'in_progress') {
-status.inProgress = true;
-}
+      if (last && last.via === 'browser-tab' && last.state === 'browser') {
+        //Safari的浏览器下载器没有把最终结果回报给扩展。只声明“已交给浏览器”，不宣称完成。
+        status.browserInitiated = true;
+        status.source = last.source || null;
+        status.tabId = last.id != null ? last.id : null;
+      } else if (last) {
+        const item = itemsById.get(last.id);
+        const state = item
+          ? item.state
+          : last.state === 'interrupted'
+            ? 'interrupted'
+            : canSearchDownloads
+              ? 'interrupted'
+              : last.state;
+        if (state === 'in_progress') {
+          status.inProgress = true;
+        }
         if (state === 'complete' || last.state === 'complete') {
           status.downloaded = true;
           status.source = last.source || status.source;

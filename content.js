@@ -48,9 +48,7 @@
 
     minimizeBtn.addEventListener('click', () => {
       panel.classList.toggle('minimized');
-      minimizeBtn.textContent = panel.classList.contains('minimized')
-        ? '+'
-        : '−';
+      minimizeBtn.textContent = panel.classList.contains('minimized') ? '+' : '−';
     });
 
     closeBtn.addEventListener('click', () => {
@@ -199,9 +197,17 @@
     }
     const statusDiv = panel.querySelector('#xmu-downloader-status');
     const downloadedCount = filesData.filter((file) => file.downloaded).length;
-    statusDiv.textContent =
-      `检测到 ${filesData.length}个文件` +
-      (downloadedCount > 0 ? ` ·已下载 ${downloadedCount}个` : '');
+    const browserInitiatedCount = filesData.filter(
+      (file) => file.browserInitiated && !file.downloaded,
+    ).length;
+    let summary = `检测到 ${filesData.length}个文件`;
+    if (downloadedCount > 0) {
+      summary += ` ·已下载 ${downloadedCount}个`;
+    }
+    if (browserInitiatedCount > 0) {
+      summary += ` ·已发起 ${browserInitiatedCount}个（完成状态见浏览器下载列表）`;
+    }
+    statusDiv.textContent = summary;
     statusDiv.className = 'success';
   }
 
@@ -215,10 +221,15 @@
     }
     const total = filesData.length;
     const downloadedCount = filesData.filter((file) => file.downloaded).length;
+    const browserInitiatedCount = filesData.filter(
+      (file) => file.browserInitiated && !file.downloaded,
+    ).length;
     if (downloadedCount === total) {
       button.textContent = `重新下载全部 (${total}个文件)`;
     } else if (downloadedCount > 0) {
       button.textContent = `下载全部 (${total}个文件，已下载 ${downloadedCount}个)`;
+    } else if (browserInitiatedCount > 0) {
+      button.textContent = `下载全部 (${total}个文件，已发起 ${browserInitiatedCount}个)`;
     } else {
       button.textContent = `下载全部 (${total}个文件)`;
     }
@@ -229,19 +240,20 @@
     if (!button) {
       return;
     }
-    const badge = button
-      .closest('.xmu-file-item')
-      .querySelector('.xmu-downloaded-badge');
+    const badge = button.closest('.xmu-file-item').querySelector('.xmu-downloaded-badge');
     if (badge) {
-      badge.hidden = !file.downloaded;
+      badge.hidden = !(file.downloaded || file.browserInitiated);
+      badge.textContent = file.downloaded ? '已下载' : '已发起';
+      badge.classList.toggle('initiated', Boolean(file.browserInitiated && !file.downloaded));
     }
     if (file.actionPending || Date.now() < (file.feedbackUntil || 0)) {
       return;
     }
 
+    button.classList.toggle('downloaded', Boolean(file.downloaded && !file.downloadInProgress));
     button.classList.toggle(
-      'downloaded',
-      Boolean(file.downloaded && !file.downloadInProgress),
+      'initiated',
+      Boolean(file.browserInitiated && !file.downloaded && !file.downloadInProgress),
     );
     if (file.downloadInProgress) {
       button.textContent = '下载中...';
@@ -251,6 +263,10 @@
       button.textContent = '重新下载';
       button.disabled = false;
       button.title = '此文件已有成功下载记录，点击可重新下载';
+    } else if (file.browserInitiated) {
+      button.textContent = '再次下载';
+      button.disabled = false;
+      button.title = '已交给浏览器下载；完成状态请在浏览器下载列表中确认，点击可再次发起';
     } else {
       button.textContent = '下载';
       button.disabled = false;
@@ -273,49 +289,37 @@
       fileName: file.name,
       uploadKey: file.uploadKey || null,
     }));
-    chrome.runtime.sendMessage(
-      { type: 'GET_DOWNLOAD_STATUS', files },
-      (response) => {
-        const runtimeError = chrome.runtime.lastError;
-        if (runtimeError) {
-          console.debug(
-            '[XMU Downloader Inline] Download status unavailable:',
-            runtimeError.message,
-          );
-          return;
-        }
-        if (
-          requestId !== downloadStatusRequestId ||
-          !response ||
-          !response.success
-        ) {
-          return;
-        }
+    chrome.runtime.sendMessage({ type: 'GET_DOWNLOAD_STATUS', files }, (response) => {
+      const runtimeError = chrome.runtime.lastError;
+      if (runtimeError) {
+        console.debug('[XMU Downloader Inline] Download status unavailable:', runtimeError.message);
+        return;
+      }
+      if (requestId !== downloadStatusRequestId || !response || !response.success) {
+        return;
+      }
 
-        const statuses = response.statuses || {};
-        const buttons = panel.querySelectorAll('.xmu-download-btn');
-        filesData.forEach((file, index) => {
-          const status = statuses[downloadStatusKey(file)] || {};
-          file.downloaded = status.downloaded === true;
-          file.downloadInProgress = status.inProgress === true;
-          file.lastError = status.lastError || null;
-          file.lastSource = status.source || file.lastSource || null;
-          renderFileButton(file, buttons[index]);
-        });
-        updateDownloadSummary();
-        updateBatchButtonLabel();
-        const now = Date.now();
-        const hasPending = filesData.some(
-          (file) =>
-            file.actionPending ||
-            file.downloadInProgress ||
-            now < (file.feedbackUntil || 0),
-        );
-        if (hasPending) {
-          scheduleStatusRefresh(800);
-        }
-      },
-    );
+      const statuses = response.statuses || {};
+      const buttons = panel.querySelectorAll('.xmu-download-btn');
+      filesData.forEach((file, index) => {
+        const status = statuses[downloadStatusKey(file)] || {};
+        file.downloaded = status.downloaded === true;
+        file.downloadInProgress = status.inProgress === true;
+        file.browserInitiated = status.browserInitiated === true;
+        file.lastError = status.lastError || null;
+        file.lastSource = status.source || file.lastSource || null;
+        renderFileButton(file, buttons[index]);
+      });
+      updateDownloadSummary();
+      updateBatchButtonLabel();
+      const now = Date.now();
+      const hasPending = filesData.some(
+        (file) => file.actionPending || file.downloadInProgress || now < (file.feedbackUntil || 0),
+      );
+      if (hasPending) {
+        scheduleStatusRefresh(800);
+      }
+    });
   }
 
   //把文件条目转换为发给后台的下载请求。
@@ -340,6 +344,7 @@
     button.textContent = text;
     button.title = title || '';
     button.classList.remove('downloaded');
+    button.classList.remove('initiated');
   }
 
   //下载单个文件
@@ -351,40 +356,46 @@
     button.textContent = '准备中...';
     button.title = '';
     button.classList.remove('downloaded');
+    button.classList.remove('initiated');
 
     sendDownload(file, (response) => {
       const runtimeError = chrome.runtime.lastError;
       file.actionPending = false;
       if (runtimeError) {
-        console.error(
-          '[XMU Downloader Inline] Download error:',
-          runtimeError.message,
-        );
-        showTemporaryButtonState(
-          file,
-          button,
-          '失败',
-          runtimeError.message,
-          2200,
-        );
+        console.error('[XMU Downloader Inline] Download error:', runtimeError.message);
+        showTemporaryButtonState(file, button, '失败', runtimeError.message, 2200);
         scheduleStatusRefresh(2300);
       } else if (response && response.success) {
         console.log(
           '[XMU Downloader Inline] Download initiated:',
           response.source,
+          response.delivery || 'downloads-api',
         );
         const isOriginal = response.source === 'original';
-        file.downloadInProgress = true;
         file.lastSource = response.source;
-        showTemporaryButtonState(
-          file,
-          button,
-          isOriginal ? '已开始（原文件）' : '已开始（PDF预览）',
-          isOriginal
-            ? '正在下载平台提供的原始文件'
-            : '原件未能取得，已回退为平台生成的 PDF预览文件',
-          2500,
-        );
+        if (response.delivery === 'browser-tab') {
+          //Safari：已把下载入口交给浏览器，但不能从扩展里确认最终完成。
+          file.downloadInProgress = false;
+          file.browserInitiated = true;
+          showTemporaryButtonState(
+            file,
+            button,
+            isOriginal ? '已交给浏览器（原文件）' : '已交给浏览器（PDF预览）',
+            '已在后台标签页发起浏览器下载；完成状态请在 Safari的下载列表中确认',
+            3000,
+          );
+        } else {
+          file.downloadInProgress = true;
+          showTemporaryButtonState(
+            file,
+            button,
+            isOriginal ? '已开始（原文件）' : '已开始（PDF预览）',
+            isOriginal
+              ? '正在下载平台提供的原始文件'
+              : '原件未能取得，已回退为平台生成的 PDF预览文件',
+            2500,
+          );
+        }
         scheduleStatusRefresh(700);
       } else {
         const message = (response && response.error) || '下载失败';
@@ -398,10 +409,7 @@
 
   //下载全部文件
   function downloadAllFiles(button) {
-    console.log(
-      '[XMU Downloader Inline] Downloading all files:',
-      filesData.length,
-    );
+    console.log('[XMU Downloader Inline] Downloading all files:', filesData.length);
     button.disabled = true;
     const originalText = button.textContent;
 
@@ -467,8 +475,7 @@
     const response = await originalFetch.apply(this, args);
 
     if (typeof url === 'string') {
-      const isUploadRef =
-        url.includes('upload_reference') || url.includes('upload-reference');
+      const isUploadRef = url.includes('upload_reference') || url.includes('upload-reference');
       const isActivities = url.includes('/api/activities/');
       const hasReference = url.includes('reference');
 
@@ -514,15 +521,12 @@
     this.addEventListener('load', function () {
       if (self._url && typeof self._url === 'string') {
         const isUploadRef =
-          self._url.includes('upload_reference') ||
-          self._url.includes('upload-reference');
+          self._url.includes('upload_reference') || self._url.includes('upload-reference');
         const isActivities = self._url.includes('/api/activities/');
         const hasReference = self._url.includes('reference');
 
         if ((isActivities && isUploadRef) || (isActivities && hasReference)) {
-          console.log(
-            '[XMU Downloader Inline] ✓ MATCHED upload_references API via XHR!',
-          );
+          console.log('[XMU Downloader Inline] ✓ MATCHED upload_references API via XHR!');
           console.log('[XMU Downloader Inline] Matched URL:', self._url);
           try {
             const data = JSON.parse(this.responseText);
@@ -555,20 +559,10 @@
         return {
           // reference id用于旧的预览接口，upload id用于下载平台原件
           id: ref.id || ref.reference_id,
-          uploadId:
-            upload.id != null
-              ? upload.id
-              : ref.upload_id != null
-                ? ref.upload_id
-                : null,
+          uploadId: upload.id != null ? upload.id : ref.upload_id != null ? ref.upload_id : null,
           uploadType: upload.type || null,
           uploadKey: upload.key || null,
-          name:
-            upload.name ||
-            ref.name ||
-            ref.reference_name ||
-            ref.title ||
-            '未命名文件',
+          name: upload.name || ref.name || ref.reference_name || ref.title || '未命名文件',
         };
       });
 
@@ -588,9 +582,7 @@
 
   // hash变化时检查文件
   window.addEventListener('hashchange', function () {
-    console.log(
-      '[XMU Downloader Inline] Hash changed, checking for activity ID...',
-    );
+    console.log('[XMU Downloader Inline] Hash changed, checking for activity ID...');
     checkAndFetchFiles();
   });
 
@@ -605,10 +597,7 @@
     const hashMatch = window.location.hash.match(/#\/(\d+)/);
     if (hashMatch) {
       activityId = hashMatch[1];
-      console.log(
-        '[XMU Downloader Inline] ✓ Found activity ID in hash:',
-        activityId,
-      );
+      console.log('[XMU Downloader Inline] ✓ Found activity ID in hash:', activityId);
     }
 
     // 尝试从路径中提取activity ID
@@ -616,10 +605,7 @@
       const pathMatch = url.match(/\/activities\/(\d+)/);
       if (pathMatch) {
         activityId = pathMatch[1];
-        console.log(
-          '[XMU Downloader Inline] ✓ Found activity ID in path:',
-          activityId,
-        );
+        console.log('[XMU Downloader Inline] ✓ Found activity ID in path:', activityId);
       }
     }
 
@@ -652,20 +638,14 @@
       credentials: 'include',
     })
       .then((response) => {
-        console.log(
-          '[XMU Downloader Inline] Fetch response status:',
-          response.status,
-        );
+        console.log('[XMU Downloader Inline] Fetch response status:', response.status);
         if (!response.ok) {
           throw new Error(`HTTP ${response.status}`);
         }
         return response.json();
       })
       .then((data) => {
-        console.log(
-          '[XMU Downloader Inline] ✓ Successfully fetched data:',
-          data,
-        );
+        console.log('[XMU Downloader Inline] ✓ Successfully fetched data:', data);
         processFilesData(data);
       })
       .catch((error) => {
