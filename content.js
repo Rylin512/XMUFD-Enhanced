@@ -130,7 +130,7 @@
             </div>
             <div class="xmu-file-id">ID: ${file.id}</div>
           </div>
-          <button class="xmu-download-btn" data-file-id="${file.id}" data-file-name="${escapeHtml(file.name)}">
+          <button class="xmu-download-btn">
             下载
           </button>
         </div>
@@ -148,11 +148,9 @@
     container.innerHTML = html;
 
     // 添加下载按钮事件
-    container.querySelectorAll('.xmu-download-btn').forEach(btn => {
+    container.querySelectorAll('.xmu-download-btn').forEach((btn, index) => {
       btn.addEventListener('click', function() {
-        const fileId = this.getAttribute('data-file-id');
-        const fileName = this.getAttribute('data-file-name');
-        downloadFile(fileId, fileName, this);
+        downloadFile(files[index], this);
       });
     });
 
@@ -167,35 +165,50 @@
     console.log('[XMU Downloader Inline] Files list updated:', files.length);
   }
 
-  // 下载单个文件
-  function downloadFile(fileId, fileName, button) {
-    console.log('[XMU Downloader Inline] Downloading:', fileName);
-
-    button.disabled = true;
-    button.textContent = '下载中...';
-
+  //把文件条目转换为发给后台的下载请求
+  function sendDownload(file, callback) {
     chrome.runtime.sendMessage({
       type: 'DOWNLOAD_FILE',
-      fileId: fileId,
-      fileName: fileName
-    }, response => {
+      fileId: file.id,
+      referenceId: file.id,
+      uploadId: file.uploadId,
+      uploadType: file.type,
+      fileName: file.name,
+      allowDownload: file.allowDownload
+    }, callback);
+  }
+
+  //下载单个文件
+  function downloadFile(file, button) {
+    console.log('[XMU Downloader Inline] Downloading:', file.name);
+
+    button.disabled = true;
+    button.textContent = '准备中...';
+    button.title = '';
+
+    sendDownload(file, response => {
       if (chrome.runtime.lastError) {
         console.error('[XMU Downloader Inline] Download error:', chrome.runtime.lastError);
         button.textContent = '失败';
+        button.title = chrome.runtime.lastError.message;
         setTimeout(() => {
           button.textContent = '重试';
           button.disabled = false;
         }, 2000);
       } else if (response && response.success) {
-        console.log('[XMU Downloader Inline] Download success');
-        button.textContent = '✓ 完成';
+        console.log('[XMU Downloader Inline] Download initiated');
+        const isOriginal = response.source === 'original';
+        button.textContent = isOriginal ? '已开始（原文件）' : '已开始（PDF预览）';
+        button.title = isOriginal ? '正在下载平台提供的原始文件' : '原件未能取得，已回退为平台生成的 PDF预览文件';
         setTimeout(() => {
           button.textContent = '下载';
+          button.title = '';
           button.disabled = false;
-        }, 2000);
+        }, 2500);
       } else {
         console.error('[XMU Downloader Inline] Download failed:', response);
         button.textContent = '失败';
+        button.title = (response && response.error) || '下载失败';
         setTimeout(() => {
           button.textContent = '重试';
           button.disabled = false;
@@ -204,7 +217,8 @@
     });
   }
 
-  // 下载全部文件
+
+  //下载全部文件
   function downloadAllFiles(button) {
     console.log('[XMU Downloader Inline] Downloading all files:', filesData.length);
 
@@ -212,27 +226,41 @@
     const originalText = button.textContent;
 
     let completed = 0;
+    let succeeded = 0;
+    let failed = 0;
+    let previewCount = 0;
     const total = filesData.length;
 
     filesData.forEach((file, index) => {
       setTimeout(() => {
-        chrome.runtime.sendMessage({
-          type: 'DOWNLOAD_FILE',
-          fileId: file.id,
-          fileName: file.name
-        }, response => {
+        sendDownload(file, response => {
           completed++;
-          button.textContent = `下载中... (${completed}/${total})`;
+          if (response && response.success) {
+            succeeded++;
+            if (response.source === 'preview') {
+              previewCount++;
+            }
+          } else {
+            failed++;
+          }
+          button.textContent = `处理中... (${completed}/${total})`;
 
           if (completed === total) {
-            button.textContent = '✓ 全部完成';
+            let summary = `已发起 ${succeeded}/${total}`;
+            if (previewCount > 0) {
+              summary += `（${previewCount}个为 PDF预览）`;
+            }
+            if (failed > 0) {
+              summary += `，失败 ${failed}`;
+            }
+            button.textContent = summary;
             setTimeout(() => {
               button.textContent = originalText;
               button.disabled = false;
             }, 3000);
           }
         });
-      }, index * 500); // 每个文件间隔500ms
+      }, index * 500); //每个文件间隔500ms
     });
   }
 
@@ -240,7 +268,7 @@
   function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
-    return div.innerHTML;
+    return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
   // 拦截 fetch 请求
@@ -331,9 +359,14 @@
     if (references && references.length > 0) {
       const files = references.map(ref => {
         console.log('[XMU Downloader Inline] Processing reference:', ref);
+        const upload = ref.upload || {};
         return {
-          id: ref.id || ref.reference_id,
-          name: ref.name || ref.reference_name || ref.title || '未命名文件'
+         // reference id用于旧的预览接口，upload id用于下载平台原件
+         id: ref.id || ref.reference_id,
+         uploadId: upload.id != null ? upload.id : (ref.upload_id != null ? ref.upload_id : null),
+         uploadType: upload.type || null,
+         allowDownload: typeof upload.allow_download === 'boolean' ? upload.allow_download : ref.allow_download,
+         name: upload.name || ref.name || ref.reference_name || ref.title || '未命名文件'
         };
       });
 

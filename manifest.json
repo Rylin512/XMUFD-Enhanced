@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "XMUFD Inline",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "description": "在网页内直接显示下载按钮，无需弹窗",
   "permissions": [
     "downloads",
